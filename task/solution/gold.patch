@@ -1,0 +1,112 @@
+diff --git a/api/ranktuner/generation/drafting.py b/api/ranktuner/generation/drafting.py
+index e596b14..12c631e 100644
+--- a/api/ranktuner/generation/drafting.py
++++ b/api/ranktuner/generation/drafting.py
+@@ -75,7 +75,7 @@ VERIFIED_FACTS = (
+ # The prompt version stamped onto every draft's provenance (echoed into task_run via
+ # StructuredResult.metrics). Bumped when the system prompt / schema changes so an
+ # artifact's lineage is traceable. A module constant, not invented per call.
+-PROMPT_VERSION = "drafting.v4"
++PROMPT_VERSION = "drafting.v5"
+ 
+ # The strict tool the model fills (forced/auto in the LLM client).
+ _TOOL_NAME = "emit_article_draft"
+@@ -101,6 +101,26 @@ _PT_STYLE: dict[str, str] = {"h2": "h2", "h3": "h3", "paragraph": "normal"}
+ # sanitize (reject-don't-clean — we never persist an artifact we had to scrub).
+ _HTML_MARKUP = re.compile(r"<\s*/?[a-zA-Z]")
+ 
++# Meta descriptions render in SERP snippets; search engines truncate past ~160 chars, so an
++# over-long one had to be hand-trimmed before publish every batch. The schema description steers
++# the model to 120-160; this clamp is the hard backstop so no draft can ship an over-length meta
++# again — trim to <=160 on a word boundary (never mid-word). Public because the publish
++# serializer applies the SAME clamp at the write-to-Sanity boundary (the single source of truth
++# for the rule), which catches any envelope drafted before this clamp existed or set by a
++# metadata edit — the draft-time clamp alone never reaches an already-stored envelope.
++META_DESCRIPTION_MAX_CHARS = 160
++
++
++def clamp_meta_description(text: str) -> str:
++    if len(text) <= META_DESCRIPTION_MAX_CHARS:
++        return text
++    cut = text[:META_DESCRIPTION_MAX_CHARS]
++    boundary = cut.rfind(" ")
++    if boundary > 0:
++        cut = cut[:boundary]
++    return cut.rstrip()
++
++
+ # The stable, cacheable system prefix CARRIES the voice spec but NOT the per-draft brief, so
+ # Anthropic's 1h prefix cache hits across every draft for one voice (the brief rides in the
+ # volatile dynamic tail). Built once per call from the voice via :func:`_system_prefix`.
+@@ -277,7 +297,14 @@ def draft_output_schema(*, blocks_min: int, blocks_max: int) -> dict[str, object
+             "title": {"type": "string", "description": "A non-empty article title."},
+             "meta_description": {
+                 "type": "string",
+-                "description": "A one-sentence SEO meta description for the article.",
++                "description": (
++                    "A single-sentence SEO meta description, 120-160 characters MAX (search "
++                    "engines truncate it past ~160). State the article's argument or answer "
++                    "DIRECTLY, as a standalone sentence a searcher would find useful. NEVER open "
++                    "with meta-framing about the piece itself — no 'An opinion piece arguing "
++                    "that...', 'This article...', 'A post about...', 'In this piece...'; lead "
++                    "with the substance, not a description of the document."
++                ),
+             },
+             "seo_title": {
+                 "type": "string",
+@@ -412,6 +439,10 @@ def validate_draft(
+         raise DraftValidationError("meta_description is not a string")
+     if _HTML_MARKUP.search(meta):
+         raise DraftValidationError("meta_description contains raw-HTML markup")
++    if len(meta.strip()) > META_DESCRIPTION_MAX_CHARS:
++        raise DraftValidationError(
++            f"meta_description exceeds {META_DESCRIPTION_MAX_CHARS} chars ({len(meta.strip())})"
++        )
+ 
+     raw_tags = draft.get("tags")
+     if not isinstance(raw_tags, list) or not raw_tags:
+@@ -791,7 +822,7 @@ async def draft_article(
+ 
+ # The POV draft lane's prompt version (C-6 Phase 1 PR 4). SEPARATE from PROMPT_VERSION so a POV
+ # artifact's lineage is traceable and a POV-prompt change re-records its own cassette.
+-POV_PROMPT_VERSION = "drafting-pov.v2"
++POV_PROMPT_VERSION = "drafting-pov.v3"
+ 
+ 
+ def _pov_dynamic(*, title: str, url: str, source: str, angle: str) -> str:
+@@ -857,7 +888,7 @@ async def draft_pov(
+ # The evergreen POV lane's prompt version (Stage 4). SEPARATE from PROMPT_VERSION /
+ # POV_PROMPT_VERSION so an evergreen artifact's lineage is traceable and an evergreen-prompt change
+ # re-records its own cassette (the named register lives in _EVERGREEN_POV_CONTEXT, in the prefix).
+-EVERGREEN_PROMPT_VERSION = "drafting-evergreen.v2"
++EVERGREEN_PROMPT_VERSION = "drafting-evergreen.v3"
+ 
+ 
+ def _evergreen_dynamic(
+diff --git a/api/ranktuner/publishing/serializer.py b/api/ranktuner/publishing/serializer.py
+index cb86442..c38399e 100644
+--- a/api/ranktuner/publishing/serializer.py
++++ b/api/ranktuner/publishing/serializer.py
+@@ -54,6 +54,8 @@ import random
+ from datetime import datetime
+ from typing import Any
+ 
++from ranktuner.generation.drafting import clamp_meta_description
++
+ # The Sanity document type for an article. One place; matches the live eltexsoft.com schema.
+ # NOT operator config: the document type is a schema contract, fixed per deploy.
+ SANITY_DOC_TYPE = "post"
+@@ -166,7 +168,12 @@ def to_sanity_document(
+     for field in ("description", "seoTitle", "answerCapsule", "category"):
+         value = env.get(field)
+         if isinstance(value, str) and value.strip():
+-            document[field] = value
++            # The meta description must never reach the live doc over ~160 chars (search engines
++            # truncate the snippet). This is the authoritative enforcement point: the draft-time
++            # clamp only touches NEW drafts, so an envelope drafted before that clamp existed — or
++            # a description set by a metadata edit — still carries the un-clamped value until it
++            # publishes. Clamping here (the single funnel to Sanity) catches all of them.
++            document[field] = clamp_meta_description(value) if field == "description" else value
+ 
+     tags = _extract_list(env, "tags")
+     if tags:

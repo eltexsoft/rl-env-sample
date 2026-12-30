@@ -1,0 +1,1 @@
+cd /app/api && uv run pytest -q -o addopts="" -p no:cacheprovider tests/test_ta0008_probe.py tests/test_generation_drafting.py tests/test_publishing_serializer.py

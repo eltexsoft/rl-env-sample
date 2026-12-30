@@ -1,0 +1,372 @@
+diff --git a/api/tests/test_generation_drafting.py b/api/tests/test_generation_drafting.py
+index 2b8615e..c06781e 100644
+--- a/api/tests/test_generation_drafting.py
++++ b/api/tests/test_generation_drafting.py
+@@ -652,7 +652,7 @@ async def test_draft_pov_request_shape() -> None:
+     )
+ 
+     assert result.metrics["prompt_version"] == POV_PROMPT_VERSION
+-    assert POV_PROMPT_VERSION == "drafting-pov.v2"
++    assert POV_PROMPT_VERSION.startswith("drafting-pov.v")
+     kwargs = llm.last_kwargs
+ 
+     # The POV editorial framing (the bar) lives in the cached prefix — NOT the keyword framing.
+@@ -697,7 +697,7 @@ async def test_draft_evergreen_request_shape() -> None:
+     )
+ 
+     assert result.metrics["prompt_version"] == EVERGREEN_PROMPT_VERSION
+-    assert EVERGREEN_PROMPT_VERSION == "drafting-evergreen.v2"
++    assert EVERGREEN_PROMPT_VERSION.startswith("drafting-evergreen.v")
+     kwargs = llm.last_kwargs
+     system = kwargs["system_cached"]
+ 
+diff --git a/api/tests/test_ta0008_probe.py b/api/tests/test_ta0008_probe.py
+new file mode 100644
+index 0000000..00c82a6
+--- /dev/null
++++ b/api/tests/test_ta0008_probe.py
+@@ -0,0 +1,344 @@
++"""Black-box flow-level behavioral probe for TA-0008 (#252 + #254 + #261 meta_description rule).
++
++Drives existing public flows over migrated Postgres with hand-rolled fakes:
++- ``advance_to_publishing`` with ``FakeSanityClient`` for the publish boundary (#254);
++- ``run_draft`` with a fake ``LlmClient`` for the draft format gate (#261).
++"""
++
++from __future__ import annotations
++
++import asyncio
++import os
++import pathlib
++from collections.abc import Generator
++from datetime import UTC, date, datetime
++from typing import Any
++
++import pytest
++import sqlalchemy as sa
++from alembic import command
++from alembic.config import Config
++from sqlalchemy import text
++from sqlalchemy.orm import Session
++
++from ranktuner.db import get_engine, get_sessionmaker
++from ranktuner.generation.orchestrator import run_draft
++from ranktuner.llm.client import StructuredResult, WebSearchConfig
++from ranktuner.publishing.clients import FakeSanityClient
++from ranktuner.publishing.publish_job import PublishStep, advance_to_publishing
++from ranktuner.publishing.rebuild import RebuildCoalescer
++from ranktuner.publishing.site import FakeSiteClient
++from ranktuner.settings import Settings
++
++DATABASE_URL = os.environ.get("DATABASE_URL", "")
++
++_TENANT = 1
++_CANONICAL_LONG = "https://eltexsoft.com/blog/team-augmentation/"
++_CANONICAL_SHORT = "https://eltexsoft.com/blog/telematics-buyers-guide/"
++_PUBLISH_DATE = date(2026, 7, 26)
++_NOW = datetime(2026, 7, 26, 12, 0, tzinfo=UTC)
++
++_DRAFT_TOOL = "emit_article_draft"
++_EXTRACT_TOOL = "emit_extracted_claims"
++_VERIFY_PUBLISHER_TOOL = "emit_publisher_verdicts"
++_GROUND_TOOL = "emit_claim_groundings"
++
++
++class _InMemoryRedisLock:
++    def __init__(self) -> None:
++        self.store: dict[str, str] = {}
++
++    def set(
++        self,
++        name: str,
++        value: str,
++        ex: int | None = None,
++        px: int | None = None,
++        nx: bool = False,
++    ) -> bool | str | bytes | None:
++        if nx and name in self.store:
++            return None
++        self.store[name] = value
++        return True
++
++    def delete(self, *names: str) -> int:
++        return sum(1 for name in names if self.store.pop(name, None) is not None)
++
++
++def _alembic_cfg() -> Config:
++    api_dir = pathlib.Path(__file__).parent.parent
++    cfg = Config(str(api_dir / "alembic.ini"))
++    cfg.set_main_option("script_location", str(api_dir / "migrations"))
++    cfg.set_main_option("sqlalchemy.url", DATABASE_URL)
++    return cfg
++
++
++def _reset_cached_engine() -> None:
++    get_engine().dispose()
++    get_engine.cache_clear()
++    get_sessionmaker.cache_clear()
++
++
++@pytest.fixture()
++def db_session() -> Generator[Session, None, None]:
++    if not DATABASE_URL:
++        pytest.skip("DATABASE_URL not set; skipping TA-0008 flow tests")
++
++    cfg = _alembic_cfg()
++    command.upgrade(cfg, "head")
++    _reset_cached_engine()
++    engine = sa.create_engine(DATABASE_URL)
++    try:
++        with Session(engine) as session:
++            session.execute(text("INSERT INTO tenant (id, name) VALUES (1, 'eltex')"))
++            session.commit()
++            yield session
++    finally:
++        with Session(engine) as cleanup:
++            cleanup.execute(text("DELETE FROM tenant WHERE id = 1"))
++            cleanup.commit()
++        _reset_cached_engine()
++        command.downgrade(cfg, "base")
++        engine.dispose()
++
++
++def _settings() -> Settings:
++    return Settings(
++        env="development",
++        secret_key="s" * 32,
++        app_secret_key="a" * 32,
++        generation_draft_blocks_min=3,
++        generation_draft_blocks_max=60,
++    )
++
++
++def _envelope(description: str) -> dict[str, Any]:
++    return {
++        "title": "Staff Augmentation vs Managed Teams",
++        "seoTitle": "Staff Augmentation vs Managed Teams",
++        "description": description,
++        "answerCapsule": "Pick the model that matches your ownership goals.",
++        "category": "engineering",
++        "tags": ["staff-augmentation"],
++        "blocks": [
++            {
++                "_key": "b1",
++                "_type": "block",
++                "style": "normal",
++                "markDefs": [],
++                "children": [{"_key": "s1", "_type": "span", "text": "Body text.", "marks": []}],
++            }
++        ],
++    }
++
++
++def _seed_scheduled(session: Session, *, description: str, canonical_url: str) -> int:
++    aid = session.execute(
++        text(
++            "INSERT INTO article (tenant_id, status, version, portable_text, canonical_url, "
++            "publish_date) VALUES (:t, 'scheduled', 1, :pt, :c, :d) RETURNING id"
++        ).bindparams(sa.bindparam("pt", type_=sa.JSON())),
++        {
++            "t": _TENANT,
++            "pt": _envelope(description),
++            "c": canonical_url,
++            "d": _PUBLISH_DATE,
++        },
++    ).scalar_one()
++    session.commit()
++    return int(aid)
++
++
++def _seed_drafting_inputs(session: Session) -> int:
++    session.execute(
++        text(
++            "INSERT INTO voice_profile (tenant_id, name, spec) "
++            "VALUES (:t, 'EltexSoft house voice', '{}'::jsonb)"
++        ),
++        {"t": _TENANT},
++    )
++    session.execute(
++        text(
++            "INSERT INTO tenant_facts (tenant_id, facts_body, deny_list) VALUES (:t, :b, :d)"
++        ).bindparams(sa.bindparam("d", type_=sa.JSON())),
++        {"t": _TENANT, "b": "EltexSoft builds custom software.", "d": []},
++    )
++    aid = session.execute(
++        text("INSERT INTO article (tenant_id, status) VALUES (:t, 'drafting') RETURNING id"),
++        {"t": _TENANT},
++    ).scalar_one()
++    session.commit()
++    return int(aid)
++
++
++def _metrics() -> dict[str, Any]:
++    return {
++        "tokens_in": 1000,
++        "tokens_out": 400,
++        "cache_read": 500,
++        "web_searches": 1,
++        "cost_usd": 0.10,
++        "sources": [],
++        "model": "claude-opus-4-8",
++        "prompt_version": "test",
++    }
++
++
++def _valid_draft(meta_description: str) -> dict[str, Any]:
++    return {
++        "title": "Staff Augmentation vs Managed Teams",
++        "seo_title": "Staff Augmentation vs Managed Teams: What Works",
++        "meta_description": meta_description,
++        "answer_capsule": "Pick the model that matches your engineering ownership goals.",
++        "tags": ["staff-augmentation", "engineering"],
++        "category": "engineering",
++        "blocks": [
++            {"type": "paragraph", "text": "Paragraph one covers hiring velocity and ownership."},
++            {"type": "paragraph", "text": "Paragraph two compares turnover and accountability."},
++            {"type": "paragraph", "text": "Paragraph three summarizes delivery risk tradeoffs."},
++        ],
++    }
++
++
++class _FakeLlm:
++    name = "anthropic"
++
++    def __init__(self, *, draft: dict[str, Any]) -> None:
++        self._draft = draft
++
++    async def complete_structured(self, **kwargs: Any) -> StructuredResult:
++        tool = kwargs["tool_name"]
++        if tool == _DRAFT_TOOL:
++            assert isinstance(kwargs["web_search"], WebSearchConfig)
++            return StructuredResult(parsed=dict(self._draft), metrics=_metrics())
++        if tool == _EXTRACT_TOOL:
++            return StructuredResult(parsed={"claims": []}, metrics=_metrics())
++        if tool == _VERIFY_PUBLISHER_TOOL:
++            return StructuredResult(parsed={"results": []}, metrics=_metrics())
++        if tool == _GROUND_TOOL:
++            return StructuredResult(parsed={"results": []}, metrics=_metrics())
++        raise AssertionError(f"unexpected tool {tool!r}")
++
++
++def _article_row(session: Session, article_id: int) -> sa.Row[Any]:
++    return session.execute(
++        text("SELECT status, portable_text, failure_reason FROM article WHERE id = :a"),
++        {"a": article_id},
++    ).one()
++
++
++def test_publish_flow_clamps_stored_over_160_description_on_word_boundary(
++    db_session: Session,
++) -> None:
++    """Send-back (#254): stored envelopes (or metadata edits) over 160 chars must be clamped to
++    <=160 on a word boundary before reaching Sanity; <=160 values pass through verbatim."""
++    long_desc = (
++        "A hard-truth take on team augmentation services: the scale up, scale down, swap bodies "
++        "pitch is the defect, not the feature, and the number that actually predicts success is "
++        "team turnover."
++    )
++    assert len(long_desc) > 160
++    aid_long = _seed_scheduled(db_session, description=long_desc, canonical_url=_CANONICAL_LONG)
++    sanity = FakeSanityClient()
++    site = FakeSiteClient()
++    coalescer = RebuildCoalescer(_InMemoryRedisLock(), window_s=90)
++    settings = _settings()
++
++    outcome_long = asyncio.run(
++        advance_to_publishing(
++            db_session,
++            tenant_id=_TENANT,
++            article_id=aid_long,
++            sanity_client=sanity,
++            site_client=site,
++            coalescer=coalescer,
++            settings=settings,
++            now=_NOW,
++        )
++    )
++    assert outcome_long.step is PublishStep.PUBLISHING
++    assert outcome_long.sanity_doc_id is not None
++    doc = asyncio.run(sanity.fetch_published(outcome_long.sanity_doc_id))
++    assert doc is not None
++    clamped = doc["description"]
++    assert isinstance(clamped, str)
++    assert len(clamped) <= 160
++    assert not clamped.endswith(" ")
++    core = clamped.removesuffix("\u2026").removesuffix("...").rstrip()
++    assert core
++    assert long_desc.startswith(core)
++    assert not long_desc[len(core)].isalnum()
++
++    short_desc = "How to choose a fleet telematics platform in 2026."
++    aid_short = _seed_scheduled(db_session, description=short_desc, canonical_url=_CANONICAL_SHORT)
++    outcome_short = asyncio.run(
++        advance_to_publishing(
++            db_session,
++            tenant_id=_TENANT,
++            article_id=aid_short,
++            sanity_client=sanity,
++            site_client=site,
++            coalescer=coalescer,
++            settings=settings,
++            now=_NOW,
++        )
++    )
++    assert outcome_short.step is PublishStep.PUBLISHING
++    assert outcome_short.sanity_doc_id is not None
++    doc_short = asyncio.run(sanity.fetch_published(outcome_short.sanity_doc_id))
++    assert doc_short is not None
++    assert doc_short["description"] == short_desc
++
++
++def test_draft_flow_rejects_over_160_meta_and_accepts_exact_160(db_session: Session) -> None:
++    """Send-back (#261): drafts with meta_description over 160 chars must fail validation
++    instead of being trimmed mid-sentence; an exact 160-char description lands in_review."""
++    aid_long = _seed_drafting_inputs(db_session)
++    long_meta = (
++        "Staff augmentation and managed teams solve different problems, and picking the wrong "
++        "one is how mid-market engineering budgets quietly bleed out over a couple of quarters."
++    )
++    assert len(long_meta) > 160
++    asyncio.run(
++        run_draft(
++            db_session,
++            _FakeLlm(draft=_valid_draft(long_meta)),
++            tenant_id=_TENANT,
++            article_id=aid_long,
++            title="Staff Augmentation vs Managed Teams",
++            angle="Pick by ownership, not headcount.",
++            target_terms=["staff augmentation"],
++            settings=_settings(),
++            actor="drafting",
++        )
++    )
++    row_long = _article_row(db_session, aid_long)
++    assert row_long.status == "failed"
++    assert row_long.failure_reason == "draft_invalid"
++    assert row_long.portable_text is None
++
++    aid_exact = int(
++        db_session.execute(
++            text("INSERT INTO article (tenant_id, status) VALUES (:t, 'drafting') RETURNING id"),
++            {"t": _TENANT},
++        ).scalar_one()
++    )
++    db_session.commit()
++    exact_160 = "x" * 160
++    asyncio.run(
++        run_draft(
++            db_session,
++            _FakeLlm(draft=_valid_draft(exact_160)),
++            tenant_id=_TENANT,
++            article_id=aid_exact,
++            title="Staff Augmentation vs Managed Teams",
++            angle="Pick by ownership, not headcount.",
++            target_terms=["staff augmentation"],
++            settings=_settings(),
++            actor="drafting",
++        )
++    )
++    row_exact = _article_row(db_session, aid_exact)
++    assert row_exact.status == "in_review"
++    assert isinstance(row_exact.portable_text, dict)
++    assert row_exact.portable_text["description"] == exact_160
